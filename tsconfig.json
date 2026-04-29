@@ -27,7 +27,6 @@
   },
   "exclude": [
     "node_modules",
-    "cdk.out",
-    "lib/authorizer"
+    "cdk.out"
   ]
 }

@@ -2,7 +2,6 @@ import * as cdk from "aws-cdk-lib/core";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as apigwv2 from "aws-cdk-lib/aws-apigatewayv2";
 import * as integrations from "aws-cdk-lib/aws-apigatewayv2-integrations";
-import * as authorizers from "aws-cdk-lib/aws-apigatewayv2-authorizers";
 import * as route53 from "aws-cdk-lib/aws-route53";
 import * as targets from "aws-cdk-lib/aws-route53-targets";
 import * as acm from "aws-cdk-lib/aws-certificatemanager";
@@ -14,9 +13,18 @@ import * as path from "path";
  *
  * Provisions a Lambda + HTTP API for an MCP server authenticated by
  * hereya-cloud user-level OAuth tokens (kind: "user", with `user_id` +
- * `workspace_ids`). The MCP handler enforces workspace-level consent itself
- * by calling hereya-cloud APIs; the authorizer here only verifies the JWT
- * signature, expiry, and that the token kind is "user".
+ * `workspace_ids`).
+ *
+ * Auth is enforced **inside the MCP Lambda itself** (not by an API Gateway
+ * authorizer) so the 401 response can carry a `WWW-Authenticate` header that
+ * points MCP clients at the OAuth discovery document, per RFC 9728 / the MCP
+ * authorization spec. HTTP API v2's "simple" Lambda authorizer cannot set
+ * response headers when denying, which is why discovery has to happen in the
+ * handler.
+ *
+ * The same handler also serves the discovery routes
+ * `/.well-known/oauth-protected-resource` and
+ * `/.well-known/oauth-authorization-server`, both unauthenticated.
  *
  * Compared to aws-mcp-app-lambda this stack is intentionally thin:
  *  - No Postgres / RDS proxy
@@ -61,8 +69,10 @@ export class AwsUserMcpLambdaStack extends cdk.Stack {
       );
     }
 
+    const mcpResourceUrl = `https://${customDomain}/mcp`;
+
     // -----------------------------------------------------------------------
-    // Lambda: MCP handler
+    // Lambda: MCP handler (also serves OAuth discovery routes)
     // -----------------------------------------------------------------------
 
     const fn = new lambda.Function(this, "Handler", {
@@ -74,32 +84,9 @@ export class AwsUserMcpLambdaStack extends cdk.Stack {
       environment: {
         OAUTH_SERVER_URL: oauthServerUrl,
         HEREYA_CLOUD_API_URL: hereyaCloudApiUrl,
+        MCP_RESOURCE_URL: mcpResourceUrl,
       },
     });
-
-    // -----------------------------------------------------------------------
-    // Authorizer: user-OAuth JWT verifier (no org binding)
-    // -----------------------------------------------------------------------
-
-    const authorizerFn = new lambda.Function(this, "AuthorizerHandler", {
-      runtime: lambda.Runtime.NODEJS_22_X,
-      handler: "index.handler",
-      code: lambda.Code.fromAsset(path.join(__dirname, "authorizer")),
-      memorySize: 128,
-      timeout: cdk.Duration.seconds(10),
-      environment: {
-        OAUTH_SERVER_URL: oauthServerUrl,
-      },
-    });
-
-    const httpAuthorizer = new authorizers.HttpLambdaAuthorizer(
-      "HereyaUserAuthorizer",
-      authorizerFn,
-      {
-        responseTypes: [authorizers.HttpLambdaResponseType.SIMPLE],
-        resultsCacheTtl: cdk.Duration.minutes(5),
-      }
-    );
 
     // -----------------------------------------------------------------------
     // HTTP API + routes
@@ -109,7 +96,11 @@ export class AwsUserMcpLambdaStack extends cdk.Stack {
       apiName: this.stackName,
       corsPreflight: {
         allowOrigins: ["*"],
-        allowMethods: [apigwv2.CorsHttpMethod.POST, apigwv2.CorsHttpMethod.OPTIONS],
+        allowMethods: [
+          apigwv2.CorsHttpMethod.GET,
+          apigwv2.CorsHttpMethod.POST,
+          apigwv2.CorsHttpMethod.OPTIONS,
+        ],
         allowHeaders: ["Authorization", "Content-Type"],
       },
     });
@@ -119,11 +110,28 @@ export class AwsUserMcpLambdaStack extends cdk.Stack {
       fn
     );
 
+    // POST /mcp — auth verified inside the Lambda. No API Gateway authorizer
+    // (HTTP API v2 simple authorizers cannot set WWW-Authenticate on 401).
     httpApi.addRoutes({
       path: "/mcp",
       methods: [apigwv2.HttpMethod.POST],
       integration: lambdaIntegration,
-      authorizer: httpAuthorizer,
+    });
+
+    // OAuth Protected Resource discovery (RFC 9728). Unauthenticated.
+    httpApi.addRoutes({
+      path: "/.well-known/oauth-protected-resource",
+      methods: [apigwv2.HttpMethod.GET],
+      integration: lambdaIntegration,
+    });
+
+    // Some MCP clients pre-fetch the AS metadata directly from the resource
+    // server. The handler responds with a 302 to the upstream OAuth server's
+    // own metadata document.
+    httpApi.addRoutes({
+      path: "/.well-known/oauth-authorization-server",
+      methods: [apigwv2.HttpMethod.GET],
+      integration: lambdaIntegration,
     });
 
     // -----------------------------------------------------------------------
@@ -177,7 +185,7 @@ export class AwsUserMcpLambdaStack extends cdk.Stack {
     // -----------------------------------------------------------------------
 
     new cdk.CfnOutput(this, "MCP_ENDPOINT_URL", {
-      value: `https://${customDomain}/mcp`,
+      value: mcpResourceUrl,
     });
     new cdk.CfnOutput(this, "LAMBDA_FUNCTION_NAME", {
       value: fn.functionName,
