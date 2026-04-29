@@ -1,0 +1,21 @@
+name: hereya/aws-user-mcp-lambda
+version: 0.1.0
+description: "Deploys an AWS Lambda + API Gateway for an MCP server authenticated by hereya-cloud user-level OAuth tokens. Slim sibling of aws-mcp-app-lambda — no Postgres/S3/Cognito/Postmark."
+visibility: public
+iac: cdk
+infra: aws
+deploy: true
+parameters:
+  customDomain:
+    description: "Custom domain that will front the deployed MCP server (e.g. ai-dev.hereyalab.dev). Provisioned as an API Gateway custom domain with ACM cert + Route53 alias."
+    mandatory: true
+  oauthServerUrl:
+    description: "Hereya Cloud OAuth issuer URL whose JWKS the authorizer uses to verify incoming user-level access tokens."
+    mandatory: true
+  hereyaCloudApiUrl:
+    description: "Hereya Cloud API base URL passed to the handler for /api/workspaces/me and /api/tokens/workspace. Defaults to oauthServerUrl when unset."
+    mandatory: false
+  lambdaTimeout:
+    description: "Lambda execution timeout in seconds. Default 30."
+    mandatory: false
+    default: "30"
